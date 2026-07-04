@@ -1,0 +1,89 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+* {
+  box-sizing: border-box;
+}
+
+html {
+  scroll-behavior: smooth;
+}
+
+body {
+  @apply bg-void text-ink-50 font-body antialiased;
+  background-image: radial-gradient(circle at 15% 0%, rgba(124,58,237,0.16) 0%, rgba(8,7,14,0) 45%),
+    radial-gradient(circle at 85% 20%, rgba(59,130,246,0.13) 0%, rgba(8,7,14,0) 50%),
+    #08070E;
+  min-height: 100vh;
+}
+
+::selection {
+  background: rgba(139,92,246,0.35);
+  color: #fff;
+}
+
+::-webkit-scrollbar {
+  width: 10px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: rgba(139,92,246,0.35);
+  border-radius: 999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(139,92,246,0.55);
+}
+
+:focus-visible {
+  outline: 2px solid #A78BFA;
+  outline-offset: 3px;
+  border-radius: 4px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.001ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.001ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+@layer components {
+  .glass {
+    @apply bg-surface backdrop-blur-xl border border-border;
+  }
+
+  .glass-card {
+    @apply glass rounded-2xl shadow-card relative overflow-hidden;
+  }
+
+  .grad-text {
+    @apply bg-grad-primary bg-clip-text text-transparent;
+  }
+
+  .btn-primary {
+    @apply relative inline-flex items-center justify-center gap-2 rounded-xl px-6 py-3.5
+      font-display font-medium text-white bg-grad-primary
+      shadow-glow transition-transform duration-300 ease-out
+      hover:scale-[1.03] active:scale-[0.98] focus-visible:outline-violet-400;
+  }
+
+  .btn-secondary {
+    @apply inline-flex items-center justify-center gap-2 rounded-xl px-6 py-3.5
+      font-display font-medium text-ink-50 glass
+      transition-all duration-300 ease-out hover:border-violet-400/50 hover:bg-white/[0.07];
+  }
+
+  .eyebrow {
+    @apply font-mono text-xs tracking-[0.2em] uppercase text-violet-400;
+  }
+
+  .scan-sweep {
+    @apply pointer-events-none absolute inset-x-0 top-0 h-24 opacity-0 group-hover:opacity-100 transition-opacity duration-300;
+    background: linear-gradient(180deg, rgba(139,92,246,0) 0%, rgba(139,92,246,0.16) 45%, rgba(59,130,246,0) 100%);
+  }
+}
