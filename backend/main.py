@@ -1,9 +1,10 @@
 import asyncio
-import base64
 import json
+import logging
 import os
 import time
 import uuid
+from io import BytesIO
 from pathlib import Path
 from typing import List, Optional
 
@@ -79,6 +80,10 @@ HEADERS = {
     "Content-Type": "application/json",
 }
 
+logger = logging.getLogger("careerpilot")
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+MAX_RESUME_TEXT_CHARS = 12000
+
 
 def result_has_analysis_shape(data: object) -> bool:
     if not isinstance(data, dict):
@@ -97,58 +102,55 @@ def result_has_analysis_shape(data: object) -> bool:
     )
 
 
-async def encode_upload_file(file: UploadFile) -> dict:
-    payload = await file.read()
+async def build_text_payload(file: UploadFile) -> dict:
+    text = await extract_text_from_upload(file)
     return {
         "filename": file.filename,
         "contentType": file.content_type or "application/octet-stream",
-        "dataBase64": base64.b64encode(payload).decode("ascii"),
+        "text": text or "",
     }
 
 
 async def extract_text_from_upload(file: UploadFile) -> str:
-    """Try to extract text from the uploaded resume.
+    """Try to extract text from the uploaded resume or supporting file.
 
-    - If the file is text/*, decode as UTF-8.
-    - If it's a PDF and pypdf is available, extract pages' text.
-    - Otherwise, attempt a best-effort UTF-8 decode with errors ignored.
+    Supported types:
+    - TXT / text/plain
+    - DOCX via python-docx
+    - PDF via PyMuPDF (fitz)
     """
     raw = await file.read()
-    # Try text types first
     content_type = (file.content_type or "").lower()
-    if content_type.startswith("text/"):
+    filename = (file.filename or "").lower()
+
+    if content_type.startswith("text/") or filename.endswith(".txt"):
         try:
             return raw.decode("utf-8").strip()
         except Exception:
             return raw.decode("utf-8", errors="ignore").strip()
 
-    # Try PDF extraction if pypdf is available
-    try:
-        if content_type == "application/pdf" or (file.filename or "").lower().endswith(".pdf"):
-            try:
-                from pypdf import PdfReader
+    if content_type == "application/vnd.openxmlformats-officedocument.wordprocessingml.document" or filename.endswith(".docx"):
+        try:
+            from docx import Document
 
-                # pypdf accepts a file-like object or path; pass bytes via BytesIO
-                from io import BytesIO
+            document = Document(BytesIO(raw))
+            paragraphs = [p.text.strip() for p in document.paragraphs if p.text and p.text.strip()]
+            return "\n\n".join(paragraphs).strip()
+        except Exception as exc:
+            logger.warning("DOCX extraction failed for %s: %s", file.filename, exc)
+            return ""
 
-                reader = PdfReader(BytesIO(raw))
-                texts = []
-                for p in reader.pages:
-                    try:
-                        texts.append(p.extract_text() or "")
-                    except Exception:
-                        continue
-                joined = "\n\n".join(t for t in texts if t)
-                if joined.strip():
-                    return joined.strip()
-            except Exception:
-                # fall through to best-effort decode
-                pass
-    except Exception:
-        # pypdf import/runtime issues - ignore and fallback
-        pass
+    if content_type == "application/pdf" or filename.endswith(".pdf"):
+        try:
+            import fitz
 
-    # Last resort: decode as utf-8 with ignore
+            with fitz.open(stream=raw, filetype="pdf") as pdf:
+                pages = [page.get_text() or "" for page in pdf]
+            return "\n\n".join(p.strip() for p in pages if p.strip()).strip()
+        except Exception as exc:
+            logger.warning("PDF extraction failed for %s: %s", file.filename, exc)
+            return ""
+
     try:
         return raw.decode("utf-8").strip()
     except Exception:
@@ -172,33 +174,66 @@ def extract_error_message(payload: object) -> str:
 
 
 async def fetch_crewai_response(url: str, method: str = "GET", json_payload: Optional[dict] = None) -> dict:
-    async with httpx.AsyncClient(timeout=60) as client:
-        response = await client.request(method, url, json=json_payload, headers=HEADERS)
-        print("=" * 80)
-        print("REQUEST URL:", url)
-        print("STATUS:", response.status_code)
-        print("HEADERS:", dict(response.headers))
-        print("BODY:")
-        print(response.text)
-        print("=" * 80)
-        if response.status_code >= 400:
-            print("================================")
-            print("URL:", url)
-            print("STATUS:", response.status_code)
-            print("RESPONSE:")
-            print(response.text)
-            print("================================")
+    payload_size = len(json.dumps(json_payload, ensure_ascii=False).encode("utf-8")) if json_payload is not None else 0
+    timeout = httpx.Timeout(connect=30.0, read=300.0, write=300.0, pool=30.0)
+
+    logger.info(
+        "CrewAI request prepared url=%s method=%s payload_size=%d",
+        url,
+        method,
+        payload_size,
+    )
+
+    async with httpx.AsyncClient(timeout=timeout) as client:
         try:
+            response = await client.request(method, url, json=json_payload, headers=HEADERS)
             response.raise_for_status()
+        except httpx.ConnectTimeout as exc:
+            logger.error("CrewAI connect timeout url=%s error=%s", url, exc)
+            raise HTTPException(
+                status_code=504,
+                detail={
+                    "error": "CrewAI connect timeout",
+                    "message": "Unable to connect to the CrewAI service in time.",
+                },
+            )
+        except httpx.ReadTimeout as exc:
+            logger.error("CrewAI read timeout url=%s error=%s", url, exc)
+            raise HTTPException(
+                status_code=504,
+                detail={
+                    "error": "CrewAI read timeout",
+                    "message": "CrewAI did not respond in time while reading the response.",
+                },
+            )
+        except httpx.WriteTimeout as exc:
+            logger.error("CrewAI write timeout url=%s error=%s", url, exc)
+            raise HTTPException(
+                status_code=504,
+                detail={
+                    "error": "CrewAI write timeout",
+                    "message": "CrewAI did not accept the request payload in time.",
+                },
+            )
+        except httpx.TimeoutException as exc:
+            logger.error("CrewAI timeout url=%s error=%s", url, exc)
+            raise HTTPException(
+                status_code=504,
+                detail={
+                    "error": "CrewAI timeout",
+                    "message": "The CrewAI request timed out.",
+                },
+            )
         except httpx.HTTPStatusError as exc:
+            response = exc.response
             detail = None
             try:
-                detail = exc.response.json()
+                detail = response.json()
             except ValueError:
-                detail = exc.response.text
+                detail = response.text
 
             detail_message = extract_error_message(detail) or "CrewAI request failed"
-            is_quota_error = exc.response.status_code == 429 and any(
+            is_quota_error = response.status_code == 429 and any(
                 term in detail_message.lower()
                 for term in ["monthly", "quota", "limit exceeded"]
             )
@@ -208,16 +243,34 @@ async def fetch_crewai_response(url: str, method: str = "GET", json_payload: Opt
                     "new analyses until the quota resets."
                 )
 
+            logger.error(
+                "CrewAI HTTP error url=%s status=%s message=%s",
+                url,
+                response.status_code,
+                detail_message,
+            )
+
             raise HTTPException(
-                status_code=exc.response.status_code,
+                status_code=response.status_code,
                 detail={
                     "error": "CrewAI request failed",
                     "message": detail_message,
                 },
             )
+        except httpx.RequestError as exc:
+            logger.error("CrewAI request failed url=%s error=%s", url, exc)
+            raise HTTPException(
+                status_code=502,
+                detail={
+                    "error": "CrewAI request failed",
+                    "message": "Unable to send request to CrewAI.",
+                },
+            )
+
         try:
             return response.json()
         except ValueError:
+            logger.error("CrewAI response parse error url=%s status=%s", url, response.status_code)
             raise HTTPException(
                 status_code=502,
                 detail={
@@ -293,14 +346,18 @@ async def start_analysis(
     portfolio_url: str = Form(""),
     supportingFiles: Optional[List[UploadFile]] = File(None),
 ):
-    print("========== ANALYZE START ==========")
-    print("Resume:", resume.filename)
-    print("Job Description length:", len(jobDescription or ""))
+    logger.info(
+        "Analyze request started resume=%s job_description_length=%d supporting_files=%d",
+        resume.filename,
+        len(jobDescription or ""),
+        len(supportingFiles) if supportingFiles else 0,
+    )
 
     resume_text = await extract_text_from_upload(resume)
+    resume_text = (resume_text or "")[:MAX_RESUME_TEXT_CHARS]
 
     inputs = {
-        "resume_text": resume_text or "",
+        "resume_text": resume_text,
         "job_description": (jobDescription or "").strip(),
         "recruiter_type": recruiter_type or "",
         "target_company": target_company or "",
@@ -311,8 +368,9 @@ async def start_analysis(
         "resume_mime_type": resume.content_type or "application/octet-stream",
     }
 
+    support_payloads = []
     if supportingFiles:
-        support_payloads = [await encode_upload_file(file) for file in supportingFiles]
+        support_payloads = [await build_text_payload(file) for file in supportingFiles]
         inputs["supportingFilesJson"] = json.dumps(support_payloads, ensure_ascii=False)
         inputs["supportingFilesCount"] = str(len(support_payloads))
         inputs["supportingFileNames"] = ", ".join(file.filename or "" for file in supportingFiles)
@@ -325,8 +383,15 @@ async def start_analysis(
         },
     }
 
-    print("Payload:")
-    print(json.dumps(kickoff_payload, indent=2)[:1000])
+    payload_size = len(json.dumps(kickoff_payload, ensure_ascii=False).encode("utf-8"))
+    logger.info(
+        "CrewAI kickoff payload prepared resume_length=%d job_description_length=%d supporting_files=%d payload_size=%d request_url=%s",
+        len(resume_text),
+        len((jobDescription or "").strip()),
+        len(support_payloads),
+        payload_size,
+        CREWAI_KICKOFF_URL,
+    )
 
     response_json = await fetch_crewai_response(
         CREWAI_KICKOFF_URL,
